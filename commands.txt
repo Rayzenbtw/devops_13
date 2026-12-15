@@ -1,0 +1,68 @@
+ПРАКТИЧНА РОБОТА №13 — Continuous Deployment у тестове середовище (Варіант 2)
+Варіант 2: деплой Python-застосунку (словник) з Практичної №6.
+Обрано Варіант Б завдання: Kubernetes (minikube), kubectl set image.
+Папка practice_13_continuous_deployment — корінь Git-репозиторію (можна взяти
+репозиторій з Практичної №6 і замінити/додати файли звідси).
+
+==================== 0. Передумови ====================
+minikube start --driver=docker
+kubectl config current-context            # minikube
+# Docker Hub: створіть Access Token (Account settings -> Personal access tokens, Read & Write)
+
+==================== 1. Репозиторій і секрети ====================
+# Файл пайплайна лежить у корені як ci-workflow.yml — перемістіть його на місце:
+mkdir -p .github/workflows && mv ci-workflow.yml .github/workflows/ci.yml
+git init -b main
+git remote add origin https://github.com/<ваш-логін>/devops-practice-13.git
+# GitHub -> Settings -> Secrets and variables -> Actions:
+#   вкладка Variables -> New repository variable: DOCKERHUB_USERNAME = <логін Docker Hub>
+#   вкладка Secrets   -> New repository secret:   DOCKERHUB_TOKEN    = <Access Token>
+
+==================== 2. Self-hosted runner (на тому ж Mac, де minikube) ====================
+# GitHub -> Settings -> Actions -> Runners -> New self-hosted runner -> macOS
+# Виконайте показані там команди (вони містять ваш URL і одноразовий токен), приблизно:
+mkdir ~/actions-runner && cd ~/actions-runner
+#   curl -o actions-runner-osx-arm64.tar.gz -L <посилання зі сторінки GitHub>
+#   tar xzf ./actions-runner-osx-arm64.tar.gz
+#   ./config.sh --url https://github.com/<ваш-логін>/devops-practice-13 --token <ТОКЕН_ЗІ_СТОРІНКИ>
+./run.sh                                  # залишити запущеним в окремому терміналі
+cd -                                      # повернутись у папку проєкту
+
+==================== 3. Перший push -> перший автоматичний деплой ====================
+git add .
+git commit -m "Add CD: deploy job to minikube"
+git push -u origin main
+# GitHub -> Actions: build, test (ubuntu-latest) -> deploy (self-hosted). Скріншот №1: три зелені job.
+
+# Адреса тестового середовища:
+minikube service dictionary --url
+#   або: kubectl port-forward svc/dictionary 8080:80   ->  http://localhost:8080
+# У шапці сторінки — бейдж з версією (короткий SHA коміту). Скріншот №2 "ДО".
+
+==================== 4. Видима зміна -> автоматичний деплой ====================
+# Змініть, напр., підзаголовок у templates/index.html:
+#   "Навчальний застосунок для практичних робіт з DevOps" -> "Версія розгорнута автоматично через CD"
+git commit -am "Change subtitle (visible change for CD)"
+git push
+# Нічого не робити руками! Дочекатися пайплайну, оновити сторінку:
+# новий текст і новий SHA у бейджі. Скріншот №2 "ПІСЛЯ".
+kubectl rollout history deployment/dictionary
+
+==================== 5. "Зламаний" реліз і відкат ====================
+# Наприклад, зламати шаблон (зайва дужка в index.html) або просто вирішити, що реліз поганий.
+#   Тест test_index_page_renders не пропустить зламаний шаблон -> deploy НЕ запуститься
+#   (це і є захист needs: [build, test]). Тому для демонстрації відкату — відкотимо останній
+#   успішний реліз як "поганий":
+kubectl rollout history deployment/dictionary
+kubectl rollout undo deployment/dictionary
+kubectl rollout status deployment/dictionary
+#   (або на конкретну ревізію: kubectl rollout undo deployment/dictionary --to-revision=1)
+
+==================== 6. Перевірка відкату (Скріншот №3) ====================
+kubectl get deployment dictionary -o jsonpath='{.spec.template.spec.containers[0].image}'; echo
+kubectl rollout history deployment/dictionary
+# Оновити сторінку: старий текст і старий SHA у бейджі.
+
+==================== Прибирання ====================
+kubectl delete -f k8s/
+# Runner: Ctrl+C у вікні run.sh; видалити його можна в Settings -> Actions -> Runners.

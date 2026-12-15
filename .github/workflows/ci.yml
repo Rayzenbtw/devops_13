@@ -1,0 +1,87 @@
+# Практична №13 (Варіант 2, Python): CI з Практичної №6 + job deploy (Continuous Deployment).
+# Варіант Б завдання: розгортання в Kubernetes (minikube) через kubectl set image.
+#
+# Реєстр образів — GitHub Container Registry (ghcr.io): вхід виконується вбудованим
+# токеном GITHUB_TOKEN, тож окремі секрети в репозиторії не потрібні.
+# Job deploy виконується на self-hosted runner — тому самому комп'ютері, де працює
+# minikube, тож kubectl і minikube раннеру доступні.
+
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: pytest -v
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build artifact
+        run: bash scripts/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-files
+          path: dist/
+      - name: Docker build (перевірка, що образ збирається)
+        run: docker build -t dictionary-app:ci .
+
+  deploy:
+    # 1) лише після УСПІШНИХ build і test
+    needs: [build, test]
+    # 2) лише при push у main (не для pull request і не для інших гілок)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: self-hosted
+    permissions:
+      contents: read
+      packages: write          # дозвіл пушити образ у ghcr.io
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Image name and tag
+        run: |
+          OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE=ghcr.io/$OWNER/dictionary-app" >> "$GITHUB_ENV"
+          echo "TAG=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Build image tagged with commit SHA
+        run: docker build --build-arg APP_VERSION="$TAG" -t "$IMAGE:$TAG" .
+
+      - name: Push image to GitHub Container Registry
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:$TAG"
+
+      - name: Deploy to test environment (minikube)
+        run: |
+          # образ одразу завантажуємо в minikube — кластеру не потрібен доступ до приватного реєстру
+          minikube image load "$IMAGE:$TAG"
+          kubectl config use-context minikube
+          if kubectl get deployment dictionary >/dev/null 2>&1; then
+            kubectl set image deployment/dictionary dictionary="$IMAGE:$TAG"
+          else
+            sed "s|IMAGE_PLACEHOLDER|$IMAGE:$TAG|" k8s/deployment.yaml | kubectl apply -f -
+            kubectl apply -f k8s/service.yaml
+          fi
+          kubectl annotate deployment/dictionary kubernetes.io/change-cause="deploy $TAG" --overwrite
+          kubectl rollout status deployment/dictionary --timeout=180s
+          kubectl get pods -l app=dictionary -o wide
